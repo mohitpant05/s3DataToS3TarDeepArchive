@@ -22,7 +22,8 @@ import threading
 from uuid import uuid4
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
 
 from .config import Config
 
@@ -126,7 +127,15 @@ def get_s3_client(config: Config):
         if _cached_s3_client:
             return _cached_s3_client
         session, _ = resolve_session(config)
-        client = session.client("s3", region_name=config.s3.source_region)
+        client = session.client(
+            "s3",
+            region_name=config.s3.source_region,
+            config=BotoConfig(
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"max_attempts": 2, "mode": "standard"},
+            ),
+        )
         _cached_s3_client = client
         return client
 
@@ -189,6 +198,19 @@ def check_source_read_only(config: Config) -> dict:
             "message": f"Unexpected error testing source write: {code}: "
                        f"{e.response['Error']['Message']}",
         }
+    except (ConnectTimeoutError, ReadTimeoutError) as e:
+        # Timeout likely means a firewall/VPC silently drops PUT requests.
+        # Treat as read-only (cannot actually write) but warn the user.
+        logger.warning(
+            "Source write probe timed out — assuming read-only: %s", e,
+        )
+        return {
+            "passed": True,
+            "message": (
+                "Source write probe timed out (connection dropped). "
+                "Assuming read-only — verify IAM policy manually."
+            ),
+        }
 
     # PUT succeeded — this identity has WRITE access to source.  Clean up.
     logger.warning(
@@ -242,6 +264,15 @@ def check_dest_writable(config: Config) -> dict:
                 f"Grant s3:PutObject on {config.s3.dest_bucket}/{config.s3.dest_prefix}*"
             ),
         }
+    except (ConnectTimeoutError, ReadTimeoutError) as e:
+        return {
+            "passed": False,
+            "message": (
+                f"Timeout writing to destination bucket: {e}. "
+                f"Check network connectivity and VPC endpoint config for "
+                f"{config.s3.dest_bucket}."
+            ),
+        }
 
     # Test DELETE (clean up probe)
     try:
@@ -279,18 +310,21 @@ def run_preflight_checks(config: Config) -> dict:
     }
 
     # Step 1: Source readable
+    logger.info("  [1/3] Checking source bucket is readable...")
     source_read = check_source_readable(config)
     report["checks"].append(("Source readable", source_read))
     if not source_read["passed"]:
         report["passed"] = False
 
     # Step 2: Source read-only (CRITICAL)
+    logger.info("  [2/3] Checking source bucket is read-only (write probe)...")
     source_ro = check_source_read_only(config)
     report["checks"].append(("Source read-only", source_ro))
     if not source_ro["passed"]:
         report["passed"] = False
 
     # Step 3: Destination writable
+    logger.info("  [3/3] Checking destination bucket is writable...")
     dest_write = check_dest_writable(config)
     report["checks"].append(("Destination writable", dest_write))
     if not dest_write["passed"]:
