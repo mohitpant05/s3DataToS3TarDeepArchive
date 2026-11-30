@@ -15,6 +15,7 @@ from pathlib import Path
 
 import boto3
 
+from .aws import get_s3_client
 from .config import Config
 from .inventory import S3Object
 
@@ -33,7 +34,7 @@ def verify_objects_unchanged(
     Enabled by default for the pilot (VERIFY_BEFORE_ARCHIVE=true).
     Can be disabled for production runs behind a write freeze.
     """
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     changed: list[S3Object] = []
     checked = 0
 
@@ -114,7 +115,7 @@ def create_archive(
         logger.info("s3tar stdout: %s", result.stdout.strip())
 
     # Confirm the archive now exists in S3
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     head = s3.head_object(Bucket=config.s3.dest_bucket, Key=archive_key)
 
     archive_info = {

@@ -18,6 +18,7 @@ import boto3
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .aws import get_s3_client
 from .config import Config
 from .models import ArchiveFile, ArchiveObject
 
@@ -99,7 +100,7 @@ def export_index_to_s3(
     buffer.seek(0)
 
     # Upload to S3 Standard
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     s3.upload_fileobj(buffer, config.s3.dest_bucket, export_key)
 
     s3_uri = f"s3://{config.s3.dest_bucket}/{export_key}"

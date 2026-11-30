@@ -12,6 +12,7 @@ import logging
 
 import boto3
 
+from .aws import get_s3_client
 from .config import Config
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ def initiate_restore(
 
     Returns a status dict.  Does not wait for completion.
     """
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
 
     # Check current state
     head = s3.head_object(Bucket=archive_bucket, Key=archive_key)
@@ -90,7 +91,7 @@ def check_restore_status(
     config: Config,
 ) -> dict:
     """Poll the restore status of a Glacier object."""
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     head = s3.head_object(Bucket=archive_bucket, Key=archive_key)
 
     storage_class = head.get("StorageClass", "STANDARD")

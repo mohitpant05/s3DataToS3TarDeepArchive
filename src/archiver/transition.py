@@ -16,6 +16,7 @@ import boto3
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .aws import get_s3_client
 from .config import Config
 from .models import ArchiveFile
 
@@ -45,7 +46,7 @@ def transition_to_deep_archive(
         logger.info("No archives eligible for Deep Archive transition")
         return []
 
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     results: list[dict] = []
 
     for archive in archives:

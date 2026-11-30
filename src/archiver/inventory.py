@@ -15,8 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generator
 
-import boto3
-
+from .aws import get_s3_client
 from .config import Config
 
 logger = logging.getLogger(__name__)
@@ -43,7 +42,7 @@ def list_objects(
     is in memory at a time.  Stops early if *size_limit_bytes* is
     reached — designed for the 10 GB pilot.
     """
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
     paginator = s3.get_paginator("list_objects_v2")
 
     prefix = source_prefix if source_prefix is not None else config.s3.source_prefix

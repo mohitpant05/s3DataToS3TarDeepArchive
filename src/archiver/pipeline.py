@@ -28,6 +28,7 @@ import boto3
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .aws import get_s3_client, run_preflight_checks
 from .backup import export_index_to_s3
 from .batcher import Batch, create_batches
 from .config import Config
@@ -246,6 +247,21 @@ def run_pipeline(
         "errors": [],
     }
 
+    # --- Preflight checks ---
+    logger.info("Running AWS preflight checks...")
+    preflight = run_preflight_checks(config)
+    if not preflight["passed"]:
+        failed = [
+            f"  {name}: {check['message']}"
+            for name, check in preflight["checks"]
+            if not check["passed"]
+        ]
+        raise RuntimeError(
+            "Preflight checks FAILED — pipeline will not start:\n"
+            + "\n".join(failed)
+        )
+    logger.info("Preflight checks passed for identity %s", preflight["identity_arn"])
+
     logger.info("Starting pipeline — inventory from s3://%s/%s",
                 config.s3.source_bucket, source_prefix or config.s3.source_prefix)
 
@@ -262,7 +278,7 @@ def run_pipeline(
             )
 
             # Upload manifest to S3 for durability and resume support
-            s3 = boto3.client("s3", region_name=config.s3.source_region)
+            s3 = get_s3_client(config)
             manifest_s3_key = (
                 f"{config.s3.dest_prefix}manifests/"
                 f"batch-{stats['batches_created'] + 1:06d}.csv"
@@ -349,7 +365,7 @@ def resume_pipeline(
 
         logger.info("Found %d unfinished batches to resume", len(batches))
 
-        s3 = boto3.client("s3", region_name=config.s3.source_region)
+        s3 = get_s3_client(config)
 
         for db_batch in batches:
             stats["batches_resumed"] += 1

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import boto3
 
+from .aws import get_s3_client
 from .config import Config
 from .inventory import S3Object
 
@@ -35,7 +36,7 @@ def validate_standard(
     config: Config,
 ) -> dict:
     """Quick validation: archive exists and size is plausible."""
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
 
     try:
         head = s3.head_object(Bucket=archive_bucket, Key=archive_key)
@@ -87,7 +88,7 @@ def validate_deep(
     config: Config,
 ) -> dict:
     """Full validation: download TAR, verify every member name/size/checksum."""
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    s3 = get_s3_client(config)
 
     # Start with standard checks
     result = validate_standard(

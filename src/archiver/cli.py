@@ -107,28 +107,35 @@ def init(ctx: click.Context) -> None:
     db.create_tables()
     click.echo("  Tables created: archive_batches, archive_files, archive_objects")
 
-    # 2. S3
-    click.echo("Validating S3 access...")
-    import boto3
-
-    s3 = boto3.client("s3", region_name=config.s3.source_region)
+    # 2. AWS identity + S3 preflight checks
+    click.echo("\nResolving AWS identity...")
+    from .aws import resolve_session, run_preflight_checks
 
     try:
-        s3.head_bucket(Bucket=config.s3.source_bucket)
-        click.echo(f"  Source bucket ({config.s3.source_bucket}): OK")
-    except Exception as e:
-        click.echo(f"  Source bucket ({config.s3.source_bucket}): FAILED — {e}", err=True)
+        _, identity = resolve_session(config)
+    except RuntimeError as e:
+        click.echo(f"  {e}", err=True)
         sys.exit(1)
 
-    try:
-        s3.head_bucket(Bucket=config.s3.dest_bucket)
-        click.echo(f"  Dest bucket   ({config.s3.dest_bucket}): OK")
-    except Exception as e:
-        click.echo(f"  Dest bucket   ({config.s3.dest_bucket}): FAILED — {e}", err=True)
+    click.echo(f"  Identity: {identity['Arn']}")
+    click.echo(f"  Account:  {identity['Account']}")
+
+    click.echo("\nRunning preflight safety checks...")
+    report = run_preflight_checks(config)
+
+    for check_name, check_result in report["checks"]:
+        icon = "✓" if check_result["passed"] else "✗"
+        click.echo(f"  {icon} {check_name}: {check_result['message']}")
+
+    if not report["passed"]:
+        click.echo(
+            "\n✗ Preflight checks FAILED. Fix the issues above before proceeding.",
+            err=True,
+        )
         sys.exit(1)
 
     # 3. s3tar binary
-    click.echo("Checking s3tar binary...")
+    click.echo("\nChecking s3tar binary...")
     if shutil.which(config.archive.s3tar_binary):
         click.echo(f"  s3tar ({config.archive.s3tar_binary}): OK")
     else:
