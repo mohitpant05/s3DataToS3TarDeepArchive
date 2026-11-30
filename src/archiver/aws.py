@@ -18,6 +18,7 @@ If the source bucket is writable, the pipeline REFUSES to start.
 
 import logging
 import os
+import threading
 from uuid import uuid4
 
 import boto3
@@ -27,9 +28,11 @@ from .config import Config
 
 logger = logging.getLogger(__name__)
 
-# Module-level cache — initialized once per process
+# Thread-safe cache — fix #9
+_lock = threading.Lock()
 _cached_session: boto3.Session | None = None
 _cached_identity: dict | None = None
+_cached_s3_client = None  # fix #10: reuse S3 client
 
 
 # ------------------------------------------------------------------
@@ -65,20 +68,21 @@ def _try_session(
 def resolve_session(config: Config) -> tuple[boto3.Session, dict]:
     """Resolve AWS credentials with fallback.
 
-    1. Default boto3 chain (env vars from .env → profile → instance role)
-    2. If that fails entirely, check for explicit keys in environment
+    Thread-safe.  Session is cached and reused.
     """
     global _cached_session, _cached_identity
-    if _cached_session and _cached_identity:
-        return _cached_session, _cached_identity
+    with _lock:
+        if _cached_session and _cached_identity:
+            return _cached_session, _cached_identity
 
     errors: list[str] = []
 
     # --- Attempt 1: default chain ---
     try:
         session, identity = _try_session(config, label="default chain")
-        _cached_session = session
-        _cached_identity = identity
+        with _lock:
+            _cached_session = session
+            _cached_identity = identity
         return session, identity
     except Exception as e:
         errors.append(f"Default chain: {e}")
@@ -98,8 +102,9 @@ def resolve_session(config: Config) -> tuple[boto3.Session, dict]:
                 session_token=st,
                 label="explicit access key",
             )
-            _cached_session = session
-            _cached_identity = identity
+            with _lock:
+                _cached_session = session
+                _cached_identity = identity
             return session, identity
         except Exception as e:
             errors.append(f"Explicit access key: {e}")
@@ -113,13 +118,20 @@ def resolve_session(config: Config) -> tuple[boto3.Session, dict]:
 
 
 def get_s3_client(config: Config):
-    """Return an S3 client from the validated session.
+    """Return a cached S3 client from the validated session.
 
     Every module should call this instead of boto3.client('s3', ...).
-    The session is resolved and cached on first call.
+    Client is created once and reused (fix #10).
     """
+    global _cached_s3_client
+    with _lock:
+        if _cached_s3_client:
+            return _cached_s3_client
     session, _ = resolve_session(config)
-    return session.client("s3", region_name=config.s3.source_region)
+    client = session.client("s3", region_name=config.s3.source_region)
+    with _lock:
+        _cached_s3_client = client
+    return client
 
 
 # ------------------------------------------------------------------
@@ -159,7 +171,7 @@ def check_source_read_only(config: Config) -> dict:
       Clean up the probe immediately.
     """
     s3 = get_s3_client(config)
-    probe_key = f".archiver-safety-probe-{uuid4().hex[:8]}"
+    probe_key = f".archiver-internal/safety-probe-{uuid4().hex[:8]}"
 
     try:
         s3.put_object(

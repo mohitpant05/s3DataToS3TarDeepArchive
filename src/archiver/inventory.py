@@ -55,7 +55,7 @@ def list_objects(
 
     for page in paginator.paginate(**params):
         for obj in page.get("Contents", []):
-            if size_limit_bytes and total_bytes + obj["Size"] > size_limit_bytes:
+            if size_limit_bytes is not None and total_bytes + obj["Size"] > size_limit_bytes:
                 logger.info(
                     "Size limit reached: %s bytes across %s objects",
                     f"{total_bytes:,}",

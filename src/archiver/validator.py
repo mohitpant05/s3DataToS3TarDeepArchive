@@ -107,21 +107,21 @@ def validate_deep(
         try:
             with tarfile.open(str(tar_path), "r") as tar:
                 members = tar.getmembers()
-                result["archived_count"] = len(members)
+                # Fix #24: count only file members, not directories
+                file_members = [m for m in members if m.isfile()]
+                result["archived_count"] = len(file_members)
 
-                if len(members) != len(expected_objects):
+                if len(file_members) != len(expected_objects):
                     result["valid"] = False
                     result["errors"].append(
                         f"Object count mismatch: expected {len(expected_objects)}, "
-                        f"found {len(members)} in TAR"
+                        f"found {len(file_members)} files in TAR"
                     )
 
                 verified = 0
                 checksums: dict[str, str] = {}
 
-                for member in members:
-                    if not member.isfile():
-                        continue
+                for member in file_members:
 
                     if member.name not in expected_map:
                         result["valid"] = False
@@ -141,23 +141,24 @@ def validate_deep(
                         )
                         continue
 
-                    # SHA-256 checksum
+                    # SHA-256 checksum — fix #16: use context manager to close FD
                     f = tar.extractfile(member)
                     if f:
-                        sha256 = hashlib.sha256()
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            sha256.update(chunk)
-                        checksums[member.name] = sha256.hexdigest()
-                        verified += 1
+                        with f:
+                            sha256 = hashlib.sha256()
+                            while True:
+                                chunk = f.read(65536)
+                                if not chunk:
+                                    break
+                                sha256.update(chunk)
+                            checksums[member.name] = sha256.hexdigest()
+                            verified += 1
 
                 result["verified_count"] = verified
                 result["checksums"] = checksums
 
                 # Check for missing objects (in manifest but not in TAR)
-                tar_names = {m.name for m in members if m.isfile()}
+                tar_names = {m.name for m in file_members}
                 missing = set(expected_map.keys()) - tar_names
                 if missing:
                     result["valid"] = False

@@ -7,11 +7,8 @@ Lookup flow:
      → hits the UNIQUE index, single B-tree traversal
   4. Compare full bucket_name + object_key (collision guard)
   5. JOIN archive_files for the TAR location and storage class
-
-One index.  One join.  One row back.
 """
 
-import hashlib
 import logging
 
 from sqlalchemy import select
@@ -19,13 +16,9 @@ from sqlalchemy.orm import Session
 
 from .config import Config
 from .models import ArchiveFile, ArchiveObject
+from .utils import compute_object_hash, decode_object_key
 
 logger = logging.getLogger(__name__)
-
-
-def compute_object_hash(bucket: str, key: str) -> bytes:
-    """SHA-256(bucket/key) → 32 raw bytes."""
-    return hashlib.sha256(f"{bucket}/{key}".encode("utf-8")).digest()
 
 
 def lookup_object(
@@ -55,11 +48,7 @@ def lookup_object(
     obj, archive = result
 
     # Collision guard: compare full key, not just hash
-    stored_key = (
-        obj.object_key.decode("utf-8")
-        if isinstance(obj.object_key, bytes)
-        else obj.object_key
-    )
+    stored_key = decode_object_key(obj.object_key) if isinstance(obj.object_key, bytes) else obj.object_key
     if obj.bucket_name != target_bucket or stored_key != key:
         logger.warning(
             "Hash collision: searched %s/%s but found %s/%s",

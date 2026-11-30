@@ -55,6 +55,10 @@ def create_batches(
     before the next one is yielded.
     """
     tar_size_limit = int(config.archive.tar_size_gb * 1024 * 1024 * 1024)
+    if tar_size_limit <= 0:
+        raise ValueError(
+            f"TAR_SIZE_GB must be > 0, got {config.archive.tar_size_gb}"
+        )
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
     current = Batch(batch_number=1)
