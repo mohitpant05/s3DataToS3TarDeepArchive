@@ -99,8 +99,9 @@ def transition_to_deep_archive(
                 "error": str(e),
             })
 
-    # Commit storage_class updates
-    session.commit()
+    # Caller owns the transaction — do NOT commit here.
+    # session.flush() per archive above makes changes visible within
+    # the session; the pipeline commits when it's ready.
 
     logger.info(
         "Transition complete: %d archives processed", len(results),

@@ -12,20 +12,18 @@ Supports two modes:
   - Fresh run: inventory → batch → process each batch end-to-end
   - Resume:    find unfinished batches in DB, resume from last state
 
-Each batch is claimed with a worker lock (hostname:pid) to prevent
+Each batch is claimed with an atomic SELECT … FOR UPDATE to prevent
 duplicate processing if two workers start accidentally.
 """
 
-import csv
 import logging
 import os
 import socket
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import boto3
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .aws import get_s3_client, run_preflight_checks
@@ -44,28 +42,66 @@ logger = logging.getLogger(__name__)
 
 LOCK_TIMEOUT = timedelta(hours=1)
 
+# States that indicate the previous worker crashed mid-operation —
+# the batch may have partial S3 artifacts with no DB record.
+_UNSAFE_RECLAIM_STATES = frozenset({"ARCHIVE_CREATING"})
+
 
 def _worker_id() -> str:
     """Unique identifier for this worker process."""
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
-def _claim_batch(session: Session, batch: ArchiveBatch) -> bool:
-    """Try to claim a batch.  Returns False if already locked by another worker."""
-    worker = _worker_id()
-    now = datetime.utcnow()
+def _utcnow() -> datetime:
+    """Timezone-aware UTC now."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
-    if batch.locked_by and batch.locked_at:
-        if now - batch.locked_at < LOCK_TIMEOUT:
-            if batch.locked_by != worker:
+
+def _claim_batch(session: Session, batch: ArchiveBatch) -> bool:
+    """Atomically claim a batch using SELECT … FOR UPDATE.
+
+    Fixes review findings #2 (race condition) and #3 (unsafe reclaim).
+    """
+    worker = _worker_id()
+    now = _utcnow()
+
+    # Re-fetch with row lock to prevent race between concurrent workers
+    locked_batch = session.execute(
+        select(ArchiveBatch)
+        .where(ArchiveBatch.batch_id == batch.batch_id)
+        .with_for_update()
+    ).scalar_one()
+
+    if locked_batch.locked_by and locked_batch.locked_at:
+        if now - locked_batch.locked_at < LOCK_TIMEOUT:
+            if locked_batch.locked_by != worker:
                 logger.warning(
                     "Batch %d locked by %s (since %s) — skipping",
-                    batch.batch_id, batch.locked_by, batch.locked_at,
+                    batch.batch_id, locked_batch.locked_by, locked_batch.locked_at,
                 )
                 return False
+        else:
+            # Lock expired — check if the batch is in an unsafe state
+            if locked_batch.batch_status in _UNSAFE_RECLAIM_STATES:
+                logger.error(
+                    "Batch %d lock expired in unsafe state %s — "
+                    "previous worker may have left partial S3 artifacts. "
+                    "Manual investigation required. Marking FAILED.",
+                    batch.batch_id, locked_batch.batch_status,
+                )
+                locked_batch.batch_status = "FAILED"
+                locked_batch.error_message = (
+                    f"Lock expired in state {locked_batch.batch_status}. "
+                    f"Previous worker: {locked_batch.locked_by}. "
+                    f"Manual reconciliation required."
+                )
+                locked_batch.locked_by = None
+                locked_batch.locked_at = None
+                session.flush()
+                return False
 
-    batch.locked_by = worker
-    batch.locked_at = now
+    locked_batch.locked_by = worker
+    locked_batch.locked_at = now
     session.flush()
     return True
 
@@ -81,10 +117,10 @@ def _process_batch(
 ) -> dict:
     """Drive a single batch through the state machine.
 
-    Returns a result dict with what happened.
+    Returns a result dict with status and indexed count.
     """
     batch_id = db_batch.batch_id
-    result = {"batch_id": batch_id, "status": "ok", "errors": []}
+    result = {"batch_id": batch_id, "status": "ok", "errors": [], "objects_indexed": 0}
 
     # --- Claim ---
     if not _claim_batch(session, db_batch):
@@ -92,9 +128,10 @@ def _process_batch(
         return result
 
     # --- Pre-archive verification ---
+    # Fix #5: only accept MANIFEST_READY, not PENDING
     if (
         config.archive.verify_before_archive
-        and db_batch.batch_status in ("MANIFEST_READY", "PENDING")
+        and db_batch.batch_status == "MANIFEST_READY"
     ):
         logger.info("[Batch %d] Verifying source objects unchanged", batch_id)
         changed = verify_objects_unchanged(objects, config)
@@ -107,10 +144,11 @@ def _process_batch(
             return result
 
     # --- Archive creation ---
-    if db_batch.batch_status in ("MANIFEST_READY", "PENDING"):
+    # Fix #5: only MANIFEST_READY is a valid entry point for creation
+    if db_batch.batch_status == "MANIFEST_READY":
         logger.info("[Batch %d] Creating archive", batch_id)
         db_batch.batch_status = "ARCHIVE_CREATING"
-        db_batch.started_at = datetime.utcnow()
+        db_batch.started_at = _utcnow()
         session.flush()
 
         archive_key = (
@@ -156,7 +194,7 @@ def _process_batch(
         return result
 
     # --- Validation ---
-    if db_batch.batch_status in ("ARCHIVE_CREATED",):
+    if db_batch.batch_status == "ARCHIVE_CREATED":
         logger.info("[Batch %d] Validating archive", batch_id)
 
         if deep_validate:
@@ -180,7 +218,7 @@ def _process_batch(
             return result
 
         db_archive.archive_status = "VALIDATED"
-        db_archive.verified_at = datetime.utcnow()
+        db_archive.verified_at = _utcnow()
         db_batch.batch_status = "ARCHIVE_VALIDATED"
         session.flush()
 
@@ -191,6 +229,7 @@ def _process_batch(
         db_batch.processed_objects = indexed
         db_batch.batch_status = "INDEX_COMMITTED"
         session.flush()
+        result["objects_indexed"] = indexed
 
     # --- Backup index ---
     if db_batch.batch_status == "INDEX_COMMITTED":
@@ -208,18 +247,28 @@ def _process_batch(
 
         if not dry_run_transition:
             db_batch.batch_status = "DEEP_ARCHIVE_TRANSITIONED"
-        session.flush()
+            session.flush()
 
     # --- Complete ---
-    if db_batch.batch_status in ("DEEP_ARCHIVE_TRANSITIONED", "BACKUP_CONFIRMED"):
+    # Fix #4: only mark COMPLETED after actual transition, not dry-run
+    if db_batch.batch_status == "DEEP_ARCHIVE_TRANSITIONED":
         db_batch.batch_status = "COMPLETED"
-        db_batch.completed_at = datetime.utcnow()
+        db_batch.completed_at = _utcnow()
         db_batch.locked_by = None
         db_batch.locked_at = None
         session.flush()
+        result["status"] = "completed"
+        logger.info("[Batch %d] Completed successfully", batch_id)
+    elif dry_run_transition and db_batch.batch_status == "BACKUP_CONFIRMED":
+        # Dry-run: leave at BACKUP_CONFIRMED so real transition can run later
+        db_batch.locked_by = None
+        db_batch.locked_at = None
+        session.flush()
+        result["status"] = "dry_run_complete"
+        logger.info("[Batch %d] Dry-run complete — batch stays at BACKUP_CONFIRMED", batch_id)
+    else:
+        result["status"] = "completed"
 
-    result["status"] = "completed"
-    logger.info("[Batch %d] Completed successfully", batch_id)
     return result
 
 
@@ -231,13 +280,9 @@ def run_pipeline(
     deep_validate: bool = False,
     dry_run_transition: bool = False,
 ) -> dict:
-    """Run the full archival pipeline — inventory, batch, process.
-
-    Creates new batches from the S3 inventory and processes each one
-    end-to-end through the state machine.
-    """
-    manifest_dir = Path("manifests")
-    manifest_dir.mkdir(parents=True, exist_ok=True)
+    """Run the full archival pipeline — inventory, batch, process."""
+    # Fix #13: use a temp directory instead of CWD-relative path
+    manifest_dir = Path(tempfile.mkdtemp(prefix="archiver-manifests-"))
 
     stats = {
         "batches_created": 0,
@@ -268,57 +313,67 @@ def run_pipeline(
     objects = list_objects(config, size_limit_bytes=size_limit_bytes,
                           source_prefix=source_prefix)
 
-    with db.session() as session:
-        for batch_info, manifest_path in create_batches(objects, config, manifest_dir):
-            # Create the batch record
-            db_batch = ArchiveBatch(
-                expected_objects=batch_info.object_count,
-                expected_bytes=batch_info.total_size,
-                batch_status="MANIFEST_READY",
-            )
+    try:
+        with db.session() as session:
+            for batch_info, manifest_path in create_batches(objects, config, manifest_dir):
+                # Create the batch record
+                db_batch = ArchiveBatch(
+                    expected_objects=batch_info.object_count,
+                    expected_bytes=batch_info.total_size,
+                    batch_status="MANIFEST_READY",
+                )
 
-            # Upload manifest to S3 for durability and resume support
-            s3 = get_s3_client(config)
-            manifest_s3_key = (
-                f"{config.s3.dest_prefix}manifests/"
-                f"batch-{stats['batches_created'] + 1:06d}.csv"
-            )
-            s3.upload_file(
-                str(manifest_path), config.s3.dest_bucket, manifest_s3_key,
-            )
-            db_batch.manifest_key = manifest_s3_key
+                session.add(db_batch)
+                session.flush()  # assigns batch_id
 
-            session.add(db_batch)
-            session.flush()  # assigns batch_id
+                # Fix #11: use batch_id for manifest S3 key, not local counter
+                manifest_s3_key = (
+                    f"{config.s3.dest_prefix}manifests/"
+                    f"batch-{db_batch.batch_id:06d}.csv"
+                )
+                s3 = get_s3_client(config)
+                s3.upload_file(
+                    str(manifest_path), config.s3.dest_bucket, manifest_s3_key,
+                )
+                db_batch.manifest_key = manifest_s3_key
+                session.flush()
 
-            stats["batches_created"] += 1
-            logger.info(
-                "[Batch %d] Created — %d objects, %s bytes",
-                db_batch.batch_id,
-                batch_info.object_count,
-                f"{batch_info.total_size:,}",
-            )
+                stats["batches_created"] += 1
+                logger.info(
+                    "[Batch %d] Created — %d objects, %s bytes",
+                    db_batch.batch_id,
+                    batch_info.object_count,
+                    f"{batch_info.total_size:,}",
+                )
 
-            # Process this batch end-to-end
-            batch_result = _process_batch(
-                session=session,
-                db_batch=db_batch,
-                objects=batch_info.objects,
-                manifest_path=manifest_path,
-                config=config,
-                deep_validate=deep_validate,
-                dry_run_transition=dry_run_transition,
-            )
+                # Process this batch end-to-end
+                batch_result = _process_batch(
+                    session=session,
+                    db_batch=db_batch,
+                    objects=batch_info.objects,
+                    manifest_path=manifest_path,
+                    config=config,
+                    deep_validate=deep_validate,
+                    dry_run_transition=dry_run_transition,
+                )
 
-            if batch_result["status"] == "completed":
-                stats["batches_completed"] += 1
-                stats["objects_indexed"] += db_batch.processed_objects
-            elif batch_result["status"] == "failed":
-                stats["batches_failed"] += 1
-                stats["errors"].extend(batch_result["errors"])
+                # Fix #12: use objects_indexed from result, not stale db_batch field
+                if batch_result["status"] in ("completed", "dry_run_complete"):
+                    stats["batches_completed"] += 1
+                    stats["objects_indexed"] += batch_result["objects_indexed"]
+                elif batch_result["status"] == "failed":
+                    stats["batches_failed"] += 1
+                    stats["errors"].extend(batch_result["errors"])
 
-            # Commit after each batch — partial progress is preserved
-            session.commit()
+                # Commit after each batch — partial progress is preserved
+                session.commit()
+
+                # Clean up local manifest after successful S3 upload + commit
+                manifest_path.unlink(missing_ok=True)
+    finally:
+        # Fix #13: clean up temp manifest directory
+        import shutil
+        shutil.rmtree(manifest_dir, ignore_errors=True)
 
     logger.info(
         "Pipeline finished: %d batches (%d completed, %d failed)",
@@ -336,12 +391,7 @@ def resume_pipeline(
     deep_validate: bool = False,
     dry_run_transition: bool = False,
 ) -> dict:
-    """Resume processing of unfinished batches.
-
-    Finds batches in non-terminal states (not COMPLETED or FAILED),
-    downloads their manifests from S3, and resumes from the last
-    committed state.
-    """
+    """Resume processing of unfinished batches."""
     stats = {
         "batches_resumed": 0,
         "batches_completed": 0,
@@ -370,7 +420,6 @@ def resume_pipeline(
         for db_batch in batches:
             stats["batches_resumed"] += 1
 
-            # Download manifest from S3
             if not db_batch.manifest_key:
                 logger.error(
                     "Batch %d has no manifest_key — cannot resume",
@@ -382,44 +431,47 @@ def resume_pipeline(
                 stats["batches_failed"] += 1
                 continue
 
-            with tempfile.NamedTemporaryFile(
-                suffix=".csv", delete=False, mode="w",
-            ) as tmp:
-                tmp_path = Path(tmp.name)
+            # Fix #27: use try/finally for temp file cleanup
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    suffix=".csv", delete=False, mode="w",
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
 
-            s3.download_file(
-                config.s3.dest_bucket, db_batch.manifest_key, str(tmp_path),
-            )
-            objects = read_manifest(tmp_path)
+                s3.download_file(
+                    config.s3.dest_bucket, db_batch.manifest_key, str(tmp_path),
+                )
+                objects = read_manifest(tmp_path)
 
-            logger.info(
-                "[Batch %d] Resuming from state %s (%d objects)",
-                db_batch.batch_id,
-                db_batch.batch_status,
-                len(objects),
-            )
+                logger.info(
+                    "[Batch %d] Resuming from state %s (%d objects)",
+                    db_batch.batch_id,
+                    db_batch.batch_status,
+                    len(objects),
+                )
 
-            batch_result = _process_batch(
-                session=session,
-                db_batch=db_batch,
-                objects=objects,
-                manifest_path=tmp_path,
-                config=config,
-                deep_validate=deep_validate,
-                dry_run_transition=dry_run_transition,
-            )
+                batch_result = _process_batch(
+                    session=session,
+                    db_batch=db_batch,
+                    objects=objects,
+                    manifest_path=tmp_path,
+                    config=config,
+                    deep_validate=deep_validate,
+                    dry_run_transition=dry_run_transition,
+                )
 
-            if batch_result["status"] == "completed":
-                stats["batches_completed"] += 1
-                stats["objects_indexed"] += db_batch.processed_objects
-            elif batch_result["status"] == "failed":
-                stats["batches_failed"] += 1
-                stats["errors"].extend(batch_result["errors"])
+                if batch_result["status"] in ("completed", "dry_run_complete"):
+                    stats["batches_completed"] += 1
+                    stats["objects_indexed"] += batch_result["objects_indexed"]
+                elif batch_result["status"] == "failed":
+                    stats["batches_failed"] += 1
+                    stats["errors"].extend(batch_result["errors"])
 
-            session.commit()
-
-            # Clean up temp file
-            tmp_path.unlink(missing_ok=True)
+                session.commit()
+            finally:
+                if tmp_path:
+                    tmp_path.unlink(missing_ok=True)
 
     logger.info(
         "Resume finished: %d batches (%d completed, %d failed)",

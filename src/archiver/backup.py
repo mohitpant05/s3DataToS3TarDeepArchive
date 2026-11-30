@@ -4,17 +4,18 @@ The MySQL database must not be the only copy of the object-to-archive
 mapping.  This module exports the mapping to S3 Standard as a gzipped
 CSV that can be re-imported with LOAD DATA INFILE or parsed by any tool.
 
-Backups are stored separately from the Deep Archive TAR objects:
-  {dest_prefix}backups/index-export-{batch|full}-{timestamp}.csv.gz
+Fix for review finding #7: writes to a temp file on disk instead of
+BytesIO to avoid OOM at 363M rows.  Uses yield_per(10_000) so
+SQLAlchemy doesn't load all rows into memory either.
 """
 
 import csv
 import gzip
-import io
 import logging
-from datetime import datetime
+import os
+import tempfile
+from datetime import datetime, timezone
 
-import boto3
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,12 +33,10 @@ def export_index_to_s3(
 ) -> str:
     """Export object→archive mappings as gzipped CSV to S3.
 
-    If batch_id is provided, exports only that batch's mappings.
-    Otherwise exports the full index.
-
-    Returns the S3 URI of the exported file.
+    Streams rows from MySQL to a temp file on disk, then uploads.
+    Never holds the full result set in memory.
     """
-    timestamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
     if batch_id:
         export_key = (
@@ -50,7 +49,6 @@ def export_index_to_s3(
             f"index-export-full-{timestamp}.csv.gz"
         )
 
-    # Build query: join archive_objects with archive_files
     query = (
         select(
             ArchiveObject.bucket_name,
@@ -66,42 +64,41 @@ def export_index_to_s3(
     if batch_id:
         query = query.where(ArchiveFile.batch_id == batch_id)
 
-    # Stream results into gzipped CSV in memory
-    buffer = io.BytesIO()
+    # Stream to temp file on disk — avoids OOM at 363M rows
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".csv.gz")
     row_count = 0
 
-    with gzip.GzipFile(fileobj=buffer, mode="wb") as gz:
-        text_wrapper = io.TextIOWrapper(gz, encoding="utf-8", newline="")
-        writer = csv.writer(text_wrapper)
-
-        # Header
-        writer.writerow([
-            "bucket_name", "object_key", "object_size",
-            "original_etag", "archive_bucket", "archive_key",
-        ])
-
-        for row in session.execute(query):
-            obj_key = row.object_key
-            if isinstance(obj_key, bytes):
-                obj_key = obj_key.decode("utf-8")
-
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8", newline="") as gz:
+            writer = csv.writer(gz)
             writer.writerow([
-                row.bucket_name,
-                obj_key,
-                row.object_size,
-                row.original_etag,
-                row.archive_bucket,
-                row.archive_key,
+                "bucket_name", "object_key", "object_size",
+                "original_etag", "archive_bucket", "archive_key",
             ])
-            row_count += 1
 
-        text_wrapper.flush()
+            # yield_per streams 10K rows at a time from MySQL
+            for row in session.execute(query).yield_per(10_000):
+                obj_key = row.object_key
+                if isinstance(obj_key, bytes):
+                    obj_key = obj_key.decode("utf-8", errors="surrogateescape")
 
-    buffer.seek(0)
+                writer.writerow([
+                    row.bucket_name,
+                    obj_key,
+                    row.object_size,
+                    row.original_etag,
+                    row.archive_bucket,
+                    row.archive_key,
+                ])
+                row_count += 1
 
-    # Upload to S3 Standard
-    s3 = get_s3_client(config)
-    s3.upload_fileobj(buffer, config.s3.dest_bucket, export_key)
+        # Upload temp file to S3
+        s3 = get_s3_client(config)
+        s3.upload_file(tmp_path, config.s3.dest_bucket, export_key)
+
+    finally:
+        os.close(tmp_fd)
+        os.unlink(tmp_path)
 
     s3_uri = f"s3://{config.s3.dest_bucket}/{export_key}"
     logger.info("Index exported: %s (%s rows)", s3_uri, f"{row_count:,}")

@@ -10,6 +10,7 @@ produce incorrect archive contents.
 """
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -85,8 +86,21 @@ def create_archive(
     Returns a dict with archive_bucket, archive_key, archive_size,
     and storage_class.  Raises RuntimeError on failure.
     """
+    # Fix #8: validate s3tar binary before execution
+    import shutil
+
+    binary = config.archive.s3tar_binary
+    resolved = shutil.which(binary)
+    if not resolved:
+        raise RuntimeError(
+            f"s3tar binary not found: '{binary}'. "
+            f"Install from https://github.com/awslabs/amazon-s3-tar-tool"
+        )
+    if not os.access(resolved, os.X_OK):
+        raise RuntimeError(f"s3tar binary not executable: '{resolved}'")
+
     cmd = [
-        config.archive.s3tar_binary,
+        resolved,
         "--region", config.s3.source_region,
         "--manifest", str(manifest_path),
         "--target-bucket", config.s3.dest_bucket,
