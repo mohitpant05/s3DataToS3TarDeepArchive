@@ -24,6 +24,15 @@ class MySQLConfig:
     database: str
 
     @property
+    def server_url(self) -> str:
+        """Connection URL without a database — used to CREATE DATABASE."""
+        return (
+            f"mysql+pymysql://{quote_plus(self.user)}:{quote_plus(self.password)}"
+            f"@{self.host}:{self.port}/"
+            f"?charset=utf8mb4"
+        )
+
+    @property
     def url(self) -> str:
         """SQLAlchemy connection URL with special-character-safe encoding."""
         return (

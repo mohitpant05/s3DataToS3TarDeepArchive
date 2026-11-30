@@ -101,11 +101,18 @@ def init(ctx: click.Context) -> None:
     if not db.test_connection():
         click.echo("FAILED — cannot reach MySQL. Check MYSQL_* env vars.", err=True)
         sys.exit(1)
-    click.echo("  MySQL connection: OK")
+    click.echo("  MySQL server: OK")
 
-    click.echo("Creating tables...")
+    db_name = config.mysql.database
+    click.echo(f"Creating database '{db_name}' if it does not exist...")
+    db.create_database()
+    click.echo(f"  Database '{db_name}': OK")
+
+    click.echo("Creating tables (skips if they already exist)...")
     db.create_tables()
-    click.echo("  Tables created: archive_batches, archive_files, archive_objects")
+
+    if db.check_tables_exist():
+        click.echo("  Tables ready: archive_batches, archive_files, archive_objects")
 
     # 2. AWS identity + S3 preflight checks
     click.echo("\nResolving AWS identity...")
