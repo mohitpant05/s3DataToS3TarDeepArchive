@@ -61,16 +61,28 @@ def _parse_size(size_str: str) -> int:
 @click.pass_context
 def cli(ctx: click.Context, env_file: str | None) -> None:
     """S3 Small-Object Archiver — TAR + Deep Archive + MySQL Index"""
-    try:
-        config = Config.from_env(env_file)
-    except ValueError as e:
-        click.echo(f"Configuration error: {e}", err=True)
-        sys.exit(1)
-
-    _setup_logging(config.log_level)
     ctx.ensure_object(dict)
-    ctx.obj["config"] = config
-    ctx.obj["db"] = Database(config)
+    ctx.obj["env_file"] = env_file
+
+
+def _get_config(ctx: click.Context) -> Config:
+    """Lazy-load config — only when a command actually runs, not on --help."""
+    if "config" not in ctx.obj:
+        try:
+            config = Config.from_env(ctx.obj.get("env_file"))
+        except ValueError as e:
+            click.echo(f"Configuration error: {e}", err=True)
+            sys.exit(1)
+        _setup_logging(config.log_level)
+        ctx.obj["config"] = config
+    return ctx.obj["config"]
+
+
+def _get_db(ctx: click.Context) -> Database:
+    """Lazy-load database — only when a command actually runs."""
+    if "db" not in ctx.obj:
+        ctx.obj["db"] = Database(_get_config(ctx))
+    return ctx.obj["db"]
 
 
 # -----------------------------------------------------------------------
@@ -81,8 +93,8 @@ def cli(ctx: click.Context, env_file: str | None) -> None:
 @click.pass_context
 def init(ctx: click.Context) -> None:
     """Initialize database schema and validate all connections."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     # 1. MySQL
     click.echo("Testing MySQL connection...")
@@ -148,8 +160,8 @@ def run(
     dry_run_transition: bool,
 ) -> None:
     """Run the full archival pipeline."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     if not db.check_tables_exist():
         click.echo("Tables not found. Run 'archiver init' first.", err=True)
@@ -194,8 +206,8 @@ def resume(
     dry_run_transition: bool,
 ) -> None:
     """Resume processing of unfinished batches."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     if not db.check_tables_exist():
         click.echo("Tables not found. Run 'archiver init' first.", err=True)
@@ -229,7 +241,7 @@ def resume(
 @click.pass_context
 def status(ctx: click.Context) -> None:
     """Show batch processing status dashboard."""
-    db: Database = ctx.obj["db"]
+    db = _get_db(ctx)
 
     if not db.check_tables_exist():
         click.echo("Tables not found. Run 'archiver init' first.", err=True)
@@ -281,8 +293,8 @@ def status(ctx: click.Context) -> None:
 @click.pass_context
 def lookup(ctx: click.Context, key: str, bucket: str | None) -> None:
     """Find which archive contains an S3 object."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     from .lookup import lookup_object
 
@@ -314,7 +326,7 @@ def lookup(ctx: click.Context, key: str, bucket: str | None) -> None:
 @click.pass_context
 def restore(ctx: click.Context, archive_key: str, tier: str, days: int) -> None:
     """Initiate Glacier Deep Archive restore for a TAR archive."""
-    config: Config = ctx.obj["config"]
+    config = _get_config(ctx)
 
     from .restore import initiate_restore
 
@@ -335,7 +347,7 @@ def restore(ctx: click.Context, archive_key: str, tier: str, days: int) -> None:
 @click.pass_context
 def restore_status_cmd(ctx: click.Context, archive_key: str) -> None:
     """Check restore progress of a Glacier object."""
-    config: Config = ctx.obj["config"]
+    config = _get_config(ctx)
 
     from .restore import check_restore_status
 
@@ -358,8 +370,8 @@ def restore_status_cmd(ctx: click.Context, archive_key: str) -> None:
 @click.pass_context
 def backup_index(ctx: click.Context, batch_id: int | None) -> None:
     """Export the object→archive index to S3 as gzipped CSV."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     from .backup import export_index_to_s3
 
@@ -379,8 +391,8 @@ def backup_index(ctx: click.Context, batch_id: int | None) -> None:
 @click.pass_context
 def transition(ctx: click.Context, batch_id: int | None, dry_run: bool) -> None:
     """Move verified TAR archives to Glacier Deep Archive."""
-    config: Config = ctx.obj["config"]
-    db: Database = ctx.obj["db"]
+    config = _get_config(ctx)
+    db = _get_db(ctx)
 
     from .transition import transition_to_deep_archive
 
