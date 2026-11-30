@@ -23,12 +23,12 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .aws import get_s3_client, run_preflight_checks
 from .backup import export_index_to_s3
-from .batcher import Batch, create_batches
+from .batcher import create_batches
 from .config import Config
 from .db import Database
 from .indexer import bulk_insert_mappings
@@ -54,7 +54,7 @@ def _worker_id() -> str:
 
 def _utcnow() -> datetime:
     """Timezone-aware UTC now."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(timezone.utc)
 
 
 def _claim_batch(session: Session, batch: ArchiveBatch) -> bool:
@@ -83,15 +83,16 @@ def _claim_batch(session: Session, batch: ArchiveBatch) -> bool:
         else:
             # Lock expired — check if the batch is in an unsafe state
             if locked_batch.batch_status in _UNSAFE_RECLAIM_STATES:
+                expired_state = locked_batch.batch_status
                 logger.error(
                     "Batch %d lock expired in unsafe state %s — "
                     "previous worker may have left partial S3 artifacts. "
                     "Manual investigation required. Marking FAILED.",
-                    batch.batch_id, locked_batch.batch_status,
+                    batch.batch_id, expired_state,
                 )
                 locked_batch.batch_status = "FAILED"
                 locked_batch.error_message = (
-                    f"Lock expired in state {locked_batch.batch_status}. "
+                    f"Lock expired in state {expired_state}. "
                     f"Previous worker: {locked_batch.locked_by}. "
                     f"Manual reconciliation required."
                 )
@@ -241,11 +242,22 @@ def _process_batch(
     # --- Deep Archive transition ---
     if db_batch.batch_status == "BACKUP_CONFIRMED":
         logger.info("[Batch %d] Transitioning to Deep Archive", batch_id)
-        transition_to_deep_archive(
+        transition_results = transition_to_deep_archive(
             session, config, batch_id=batch_id, dry_run=dry_run_transition,
         )
 
         if not dry_run_transition:
+            failed = [r for r in transition_results if r.get("action") == "failed"]
+            if failed:
+                db_batch.batch_status = "FAILED"
+                db_batch.error_message = (
+                    f"{len(failed)} of {len(transition_results)} archives "
+                    f"failed Deep Archive transition"
+                )
+                session.flush()
+                result["status"] = "failed"
+                result["errors"].append(db_batch.error_message)
+                return result
             db_batch.batch_status = "DEEP_ARCHIVE_TRANSITIONED"
             session.flush()
 
@@ -281,7 +293,6 @@ def run_pipeline(
     dry_run_transition: bool = False,
 ) -> dict:
     """Run the full archival pipeline — inventory, batch, process."""
-    # Fix #13: use a temp directory instead of CWD-relative path
     manifest_dir = Path(tempfile.mkdtemp(prefix="archiver-manifests-"))
 
     stats = {
@@ -292,28 +303,28 @@ def run_pipeline(
         "errors": [],
     }
 
-    # --- Preflight checks ---
-    logger.info("Running AWS preflight checks...")
-    preflight = run_preflight_checks(config)
-    if not preflight["passed"]:
-        failed = [
-            f"  {name}: {check['message']}"
-            for name, check in preflight["checks"]
-            if not check["passed"]
-        ]
-        raise RuntimeError(
-            "Preflight checks FAILED — pipeline will not start:\n"
-            + "\n".join(failed)
-        )
-    logger.info("Preflight checks passed for identity %s", preflight["identity_arn"])
-
-    logger.info("Starting pipeline — inventory from s3://%s/%s",
-                config.s3.source_bucket, source_prefix or config.s3.source_prefix)
-
-    objects = list_objects(config, size_limit_bytes=size_limit_bytes,
-                          source_prefix=source_prefix)
-
     try:
+        # --- Preflight checks ---
+        logger.info("Running AWS preflight checks...")
+        preflight = run_preflight_checks(config)
+        if not preflight["passed"]:
+            failed = [
+                f"  {name}: {check['message']}"
+                for name, check in preflight["checks"]
+                if not check["passed"]
+            ]
+            raise RuntimeError(
+                "Preflight checks FAILED — pipeline will not start:\n"
+                + "\n".join(failed)
+            )
+        logger.info("Preflight checks passed for identity %s", preflight["identity_arn"])
+
+        logger.info("Starting pipeline — inventory from s3://%s/%s",
+                    config.s3.source_bucket, source_prefix or config.s3.source_prefix)
+
+        objects = list_objects(config, size_limit_bytes=size_limit_bytes,
+                              source_prefix=source_prefix)
+
         with db.session() as session:
             for batch_info, manifest_path in create_batches(objects, config, manifest_dir):
                 # Create the batch record

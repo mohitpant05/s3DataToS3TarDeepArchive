@@ -75,39 +75,37 @@ def resolve_session(config: Config) -> tuple[boto3.Session, dict]:
         if _cached_session and _cached_identity:
             return _cached_session, _cached_identity
 
-    errors: list[str] = []
+        errors: list[str] = []
 
-    # --- Attempt 1: default chain ---
-    try:
-        session, identity = _try_session(config, label="default chain")
-        with _lock:
+        # --- Attempt 1: default chain ---
+        try:
+            session, identity = _try_session(config, label="default chain")
             _cached_session = session
             _cached_identity = identity
-        return session, identity
-    except Exception as e:
-        errors.append(f"Default chain: {e}")
-        logger.warning("Default AWS credential chain failed: %s", e)
-
-    # --- Attempt 2: explicit keys from environment ---
-    ak = os.environ.get("AWS_ACCESS_KEY_ID")
-    sk = os.environ.get("AWS_SECRET_ACCESS_KEY")
-    st = os.environ.get("AWS_SESSION_TOKEN")
-
-    if ak and sk:
-        try:
-            session, identity = _try_session(
-                config,
-                access_key=ak,
-                secret_key=sk,
-                session_token=st,
-                label="explicit access key",
-            )
-            with _lock:
-                _cached_session = session
-                _cached_identity = identity
             return session, identity
         except Exception as e:
-            errors.append(f"Explicit access key: {e}")
+            errors.append(f"Default chain: {e}")
+            logger.warning("Default AWS credential chain failed: %s", e)
+
+        # --- Attempt 2: explicit keys from environment ---
+        ak = os.environ.get("AWS_ACCESS_KEY_ID")
+        sk = os.environ.get("AWS_SECRET_ACCESS_KEY")
+        st = os.environ.get("AWS_SESSION_TOKEN")
+
+        if ak and sk:
+            try:
+                session, identity = _try_session(
+                    config,
+                    access_key=ak,
+                    secret_key=sk,
+                    session_token=st,
+                    label="explicit access key",
+                )
+                _cached_session = session
+                _cached_identity = identity
+                return session, identity
+            except Exception as e:
+                errors.append(f"Explicit access key: {e}")
 
     raise RuntimeError(
         "No valid AWS credentials found.\n"
@@ -121,17 +119,16 @@ def get_s3_client(config: Config):
     """Return a cached S3 client from the validated session.
 
     Every module should call this instead of boto3.client('s3', ...).
-    Client is created once and reused (fix #10).
+    Client is created once and reused.
     """
     global _cached_s3_client
     with _lock:
         if _cached_s3_client:
             return _cached_s3_client
-    session, _ = resolve_session(config)
-    client = session.client("s3", region_name=config.s3.source_region)
-    with _lock:
+        session, _ = resolve_session(config)
+        client = session.client("s3", region_name=config.s3.source_region)
         _cached_s3_client = client
-    return client
+        return client
 
 
 # ------------------------------------------------------------------

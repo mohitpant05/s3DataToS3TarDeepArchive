@@ -46,10 +46,19 @@ def _parse_size(size_str: str) -> int:
         "KB": 1024,
         "B": 1,
     }
-    for suffix, mult in multipliers.items():
-        if size_str.endswith(suffix):
-            return int(float(size_str[: -len(suffix)]) * mult)
-    return int(size_str)
+    try:
+        for suffix, mult in multipliers.items():
+            if size_str.endswith(suffix):
+                num_part = size_str[: -len(suffix)]
+                if not num_part:
+                    raise ValueError(f"Missing number before '{suffix}'")
+                return int(float(num_part) * mult)
+        return int(size_str)
+    except ValueError:
+        raise click.BadParameter(
+            f"Invalid size format: '{size_str}'. "
+            f"Use a number with optional suffix: B, KB, MB, GB, TB (e.g. '10GB')"
+        )
 
 
 # -----------------------------------------------------------------------

@@ -38,7 +38,7 @@ def export_index_to_s3(
     """
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
-    if batch_id:
+    if batch_id is not None:
         export_key = (
             f"{config.s3.dest_prefix}backups/"
             f"index-export-batch-{batch_id:06d}-{timestamp}.csv.gz"
@@ -61,11 +61,12 @@ def export_index_to_s3(
         .join(ArchiveFile, ArchiveObject.archive_id == ArchiveFile.archive_id)
     )
 
-    if batch_id:
+    if batch_id is not None:
         query = query.where(ArchiveFile.batch_id == batch_id)
 
     # Stream to temp file on disk — avoids OOM at 363M rows
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=".csv.gz")
+    os.close(tmp_fd)
     row_count = 0
 
     try:
@@ -97,7 +98,6 @@ def export_index_to_s3(
         s3.upload_file(tmp_path, config.s3.dest_bucket, export_key)
 
     finally:
-        os.close(tmp_fd)
         os.unlink(tmp_path)
 
     s3_uri = f"s3://{config.s3.dest_bucket}/{export_key}"

@@ -25,7 +25,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    LargeBinary,
     String,
     Text,
 )
@@ -175,7 +174,7 @@ class ArchiveObject(Base):
         BIGINT(unsigned=True), primary_key=True, autoincrement=True,
     )
     object_hash: Mapped[bytes] = mapped_column(
-        LargeBinary(32), nullable=False,
+        VARBINARY(32), nullable=False,
         comment="SHA-256 of bucket/key — indexed for O(log n) lookup",
     )
     bucket_name: Mapped[str] = mapped_column(

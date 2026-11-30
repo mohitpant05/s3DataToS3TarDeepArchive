@@ -10,7 +10,6 @@ block/wait for completion — the user polls with ``archiver restore-status``.
 
 import logging
 
-import boto3
 from botocore.exceptions import ClientError
 
 from .aws import get_s3_client

@@ -12,7 +12,6 @@ anything — required by the design before the first production run.
 
 import logging
 
-import boto3
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -37,7 +36,7 @@ def transition_to_deep_archive(
         ArchiveFile.archive_status == "VALIDATED",
         ArchiveFile.storage_class == "STANDARD",
     )
-    if batch_id:
+    if batch_id is not None:
         query = query.where(ArchiveFile.batch_id == batch_id)
 
     archives = list(session.execute(query).scalars().all())

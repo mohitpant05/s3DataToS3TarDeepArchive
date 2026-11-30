@@ -14,8 +14,6 @@ import os
 import subprocess
 from pathlib import Path
 
-import boto3
-
 from .aws import get_s3_client
 from .config import Config
 from .inventory import S3Object
