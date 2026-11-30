@@ -11,6 +11,7 @@ block/wait for completion — the user polls with ``archiver restore-status``.
 import logging
 
 import boto3
+from botocore.exceptions import ClientError
 
 from .aws import get_s3_client
 from .config import Config
@@ -60,14 +61,30 @@ def initiate_restore(
         }
 
     # Initiate new restore
-    s3.restore_object(
-        Bucket=archive_bucket,
-        Key=archive_key,
-        RestoreRequest={
-            "Days": days,
-            "GlacierJobParameters": {"Tier": tier},
-        },
-    )
+    try:
+        s3.restore_object(
+            Bucket=archive_bucket,
+            Key=archive_key,
+            RestoreRequest={
+                "Days": days,
+                "GlacierJobParameters": {"Tier": tier},
+            },
+        )
+    except ClientError as e:
+        error_code = e.response["Error"]["Code"]
+        if error_code == "RestoreAlreadyInProgress":
+            return {
+                "status": "in_progress",
+                "storage_class": storage_class,
+                "message": "Restore already in progress",
+            }
+        if error_code == "ObjectAlreadyInActiveTierError":
+            return {
+                "status": "restored",
+                "storage_class": storage_class,
+                "message": "Object is already in an active tier",
+            }
+        raise
 
     estimate = "~12 hours" if tier == "Standard" else "~48 hours"
 

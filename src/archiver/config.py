@@ -82,45 +82,82 @@ class Config:
             load_dotenv()
 
         missing: list[str] = []
+        errors: list[str] = []
 
         def require(key: str) -> str:
+            """Return env var value.  None → missing.  Empty string is allowed."""
             val = os.environ.get(key)
-            if not val:
+            if val is None:
                 missing.append(key)
                 return ""
             return val
 
+        def safe_int(key: str, default: str) -> int:
+            raw = os.environ.get(key, default)
+            try:
+                return int(raw)
+            except (ValueError, TypeError):
+                errors.append(f"{key}={raw!r} is not a valid integer")
+                return int(default)
+
+        def safe_float(key: str, default: str) -> float:
+            raw = os.environ.get(key, default)
+            try:
+                return float(raw)
+            except (ValueError, TypeError):
+                errors.append(f"{key}={raw!r} is not a valid number")
+                return float(default)
+
+        # Collect all values — require() and safe_* never raise
+        mysql_host = require("MYSQL_HOST")
+        mysql_port = safe_int("MYSQL_PORT", "3306")
+        mysql_user = require("MYSQL_USER")
+        mysql_password = require("MYSQL_PASSWORD")
+        mysql_database = os.environ.get("MYSQL_DATABASE", "s3_archiver")
+
+        source_bucket = require("SOURCE_BUCKET")
+        dest_bucket = require("DEST_BUCKET")
+
+        tar_size_gb = safe_float("TAR_SIZE_GB", "1")
+        batch_concurrency = safe_int("BATCH_CONCURRENCY", "1")
+
+        # Report all problems at once
+        all_problems = []
+        if missing:
+            all_problems.append(
+                f"Missing required environment variables: {', '.join(missing)}"
+            )
+        if errors:
+            all_problems.extend(errors)
+        if all_problems:
+            raise ValueError("\n".join(all_problems))
+
         mysql = MySQLConfig(
-            host=require("MYSQL_HOST"),
-            port=int(os.environ.get("MYSQL_PORT", "3306")),
-            user=require("MYSQL_USER"),
-            password=require("MYSQL_PASSWORD"),
-            database=os.environ.get("MYSQL_DATABASE", "s3_archiver"),
+            host=mysql_host,
+            port=mysql_port,
+            user=mysql_user,
+            password=mysql_password,
+            database=mysql_database,
         )
 
         s3 = S3Config(
-            source_bucket=require("SOURCE_BUCKET"),
+            source_bucket=source_bucket,
             source_prefix=os.environ.get("SOURCE_PREFIX", ""),
             source_region=os.environ.get("SOURCE_REGION", "us-west-2"),
-            dest_bucket=require("DEST_BUCKET"),
+            dest_bucket=dest_bucket,
             dest_prefix=os.environ.get("DEST_PREFIX", "archives/"),
         )
 
         archive = ArchiveConfig(
-            tar_size_gb=float(os.environ.get("TAR_SIZE_GB", "1")),
+            tar_size_gb=tar_size_gb,
             s3tar_binary=os.environ.get("S3TAR_BINARY", "s3tar"),
             s3tar_mode=os.environ.get("S3TAR_MODE", "in-memory"),
             verify_before_archive=(
                 os.environ.get("VERIFY_BEFORE_ARCHIVE", "true").lower() == "true"
             ),
-            batch_concurrency=int(os.environ.get("BATCH_CONCURRENCY", "1")),
+            batch_concurrency=batch_concurrency,
         )
 
         log_level = os.environ.get("LOG_LEVEL", "INFO")
-
-        if missing:
-            raise ValueError(
-                f"Missing required environment variables: {', '.join(missing)}"
-            )
 
         return cls(mysql=mysql, s3=s3, archive=archive, log_level=log_level)

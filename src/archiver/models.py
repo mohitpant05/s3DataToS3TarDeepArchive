@@ -17,7 +17,7 @@ Indexing strategy for archive_objects:
   this entirely.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
@@ -88,7 +88,7 @@ class ArchiveBatch(Base):
         DateTime, nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow,
+        DateTime, nullable=False, default=lambda: datetime.now(timezone.utc),
     )
 
     # Relationships
@@ -138,7 +138,7 @@ class ArchiveFile(Base):
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow,
+        DateTime, nullable=False, default=lambda: datetime.now(timezone.utc),
     )
     verified_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime, nullable=True,
@@ -198,7 +198,7 @@ class ArchiveObject(Base):
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow,
+        DateTime, nullable=False, default=lambda: datetime.now(timezone.utc),
     )
 
     # Relationships
