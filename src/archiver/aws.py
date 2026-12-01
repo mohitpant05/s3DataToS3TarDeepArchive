@@ -30,7 +30,7 @@ from .config import Config
 logger = logging.getLogger(__name__)
 
 # Thread-safe cache — fix #9
-_lock = threading.Lock()
+_lock = threading.RLock()
 _cached_session: boto3.Session | None = None
 _cached_identity: dict | None = None
 _cached_s3_client = None  # fix #10: reuse S3 client
