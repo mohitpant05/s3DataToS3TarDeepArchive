@@ -67,3 +67,12 @@ def pipeline_finished(
 def pipeline_error(error: str) -> None:
     host = socket.gethostname()
     _send(f"🔥 *Pipeline crashed* on `{host}`\n```{error}```")
+
+
+def pipeline_interrupted(batches_completed: int, objects_indexed: int) -> None:
+    host = socket.gethostname()
+    _send(
+        f"⚠️ *Pipeline interrupted* (Ctrl+C) on `{host}`\n"
+        f"Batches completed before interrupt: {batches_completed}\n"
+        f"Objects indexed: {objects_indexed:,}"
+    )

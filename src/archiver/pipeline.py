@@ -393,6 +393,12 @@ def run_pipeline(
 
                 # Clean up local manifest after successful S3 upload + commit
                 manifest_path.unlink(missing_ok=True)
+    except KeyboardInterrupt:
+        logger.warning("Pipeline interrupted by user (Ctrl+C)")
+        notify.pipeline_interrupted(
+            stats["batches_completed"], stats["objects_indexed"],
+        )
+        raise
     except Exception as e:
         notify.pipeline_error(str(e))
         raise
