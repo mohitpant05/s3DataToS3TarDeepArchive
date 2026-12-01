@@ -121,6 +121,17 @@ class Config:
 
         tar_size_gb = safe_float("TAR_SIZE_GB", "1")
         batch_concurrency = safe_int("BATCH_CONCURRENCY", "1")
+        max_concurrency = os.cpu_count() or 4
+        if batch_concurrency < 1:
+            errors.append(f"BATCH_CONCURRENCY must be >= 1, got {batch_concurrency}")
+            batch_concurrency = 1
+        elif batch_concurrency > max_concurrency:
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "BATCH_CONCURRENCY=%d exceeds CPU count (%d), clamping",
+                batch_concurrency, max_concurrency,
+            )
+            batch_concurrency = max_concurrency
 
         # Report all problems at once
         all_problems = []

@@ -12,6 +12,7 @@ produce incorrect archive contents.
 import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from .aws import get_s3_client
@@ -19,6 +20,43 @@ from .config import Config
 from .inventory import S3Object
 
 logger = logging.getLogger(__name__)
+
+S3TAR_DEFAULT_TIMEOUT_S = 7200
+PROCESS_KILL_TIMEOUT_S = 30
+VERIFY_LOG_INTERVAL = 1000
+
+_proc_lock = threading.Lock()
+_active_procs: set[subprocess.Popen] = set()
+_stopping = False
+
+
+KILL_ESCALATION_TIMEOUT_S = 5
+
+
+def kill_active_processes() -> None:
+    global _stopping
+    with _proc_lock:
+        _stopping = True
+        procs = list(_active_procs)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    for proc in procs:
+        try:
+            proc.wait(timeout=KILL_ESCALATION_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def reset_stopping() -> None:
+    global _stopping
+    with _proc_lock:
+        _stopping = False
 
 
 def verify_objects_unchanged(
@@ -60,7 +98,7 @@ def verify_objects_unchanged(
             logger.warning("Cannot verify object %s: %s", obj.key, e)
 
         checked += 1
-        if checked % 1_000 == 0:
+        if checked % VERIFY_LOG_INTERVAL == 0:
             logger.info("Verified %d / %d objects", checked, len(objects))
 
     if changed:
@@ -77,7 +115,7 @@ def create_archive(
     manifest_path: Path,
     archive_key: str,
     config: Config,
-    timeout: int = 7200,
+    timeout: int = S3TAR_DEFAULT_TIMEOUT_S,
 ) -> dict:
     """Invoke s3tar to create a TAR archive from a manifest.
 
@@ -115,21 +153,32 @@ def create_archive(
 
     logger.info("Running s3tar: %s", " ".join(cmd))
 
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    with _proc_lock:
+        if _stopping:
+            raise RuntimeError("Pipeline shutting down — s3tar not started")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _active_procs.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=PROCESS_KILL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            logger.warning("s3tar process did not exit within %ds after kill", PROCESS_KILL_TIMEOUT_S)
+        raise RuntimeError(f"s3tar timed out after {timeout}s")
+    finally:
+        with _proc_lock:
+            _active_procs.discard(proc)
 
-    if result.returncode != 0:
-        logger.error("s3tar stderr: %s", result.stderr)
+    if proc.returncode != 0:
+        logger.error("s3tar stderr: %s", stderr)
         raise RuntimeError(
-            f"s3tar exited with code {result.returncode}: {result.stderr}"
+            f"s3tar exited with code {proc.returncode}: {stderr}"
         )
 
-    if result.stdout:
-        logger.info("s3tar stdout: %s", result.stdout.strip())
+    if stdout:
+        logger.info("s3tar stdout: %s", stdout.strip())
 
     # Confirm the archive now exists in S3
     s3 = get_s3_client(config)

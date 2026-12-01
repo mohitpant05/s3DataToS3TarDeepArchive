@@ -22,19 +22,34 @@ from .config import Config
 from .models import Base
 
 
+POOL_RECYCLE_S = 3600
+MIN_POOL_SIZE = 5
+POOL_HEADROOM = 2
+POOL_MAX_OVERFLOW = 10
+
+
 class Database:
     """Thin wrapper around a SQLAlchemy engine + session factory."""
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        self.engine = create_engine(
+        self.engine = self._make_engine(config)
+        self._session_factory = sessionmaker(bind=self.engine)
+        self._worker_session_factory = sessionmaker(
+            bind=self.engine, expire_on_commit=False,
+        )
+
+    @staticmethod
+    def _make_engine(config: Config):
+        pool_size = max(config.archive.batch_concurrency + POOL_HEADROOM, MIN_POOL_SIZE)
+        return create_engine(
             config.mysql.url,
-            pool_size=5,
-            pool_recycle=3600,       # reconnect before MySQL wait_timeout
-            pool_pre_ping=True,      # validate connection before checkout
+            pool_size=pool_size,
+            max_overflow=POOL_MAX_OVERFLOW,
+            pool_recycle=POOL_RECYCLE_S,
+            pool_pre_ping=True,
             echo=(config.log_level == "DEBUG"),
         )
-        self._session_factory = sessionmaker(bind=self.engine)
 
     # ------------------------------------------------------------------
     # Schema management
@@ -61,15 +76,11 @@ class Database:
 
         server_engine.dispose()
 
-        # Rebuild the main engine now that the database exists
-        self.engine = create_engine(
-            self._config.mysql.url,
-            pool_size=5,
-            pool_recycle=3600,
-            pool_pre_ping=True,
-            echo=(self._config.log_level == "DEBUG"),
-        )
+        self.engine = self._make_engine(self._config)
         self._session_factory = sessionmaker(bind=self.engine)
+        self._worker_session_factory = sessionmaker(
+            bind=self.engine, expire_on_commit=False,
+        )
 
     def create_tables(self) -> None:
         """Issue CREATE TABLE IF NOT EXISTS for every model."""
@@ -84,6 +95,14 @@ class Database:
     # ------------------------------------------------------------------
     # Session helpers
     # ------------------------------------------------------------------
+
+    def new_session(self) -> Session:
+        """Create an unmanaged session for use in worker threads.
+
+        Uses expire_on_commit=False to avoid extra SELECTs after each
+        commit in the multi-commit-per-batch state machine.
+        """
+        return self._worker_session_factory()
 
     @contextmanager
     def session(self) -> Generator[Session, None, None]:

@@ -10,6 +10,7 @@ The entire batch insert runs inside a single transaction:
 """
 
 import logging
+import time
 
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import Session
@@ -21,6 +22,13 @@ from .utils import compute_object_hash, encode_object_key
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 5_000
+DEADLOCK_MAX_RETRIES = 3
+DEADLOCK_RETRY_BASE_S = 0.5
+
+
+def _is_deadlock(exc: Exception) -> bool:
+    err_str = str(exc).lower()
+    return "deadlock" in err_str or "1213" in err_str
 
 
 def bulk_insert_mappings(
@@ -30,7 +38,8 @@ def bulk_insert_mappings(
 ) -> int:
     """Insert object→archive mappings in chunked bulk operations.
 
-    Returns the number of rows inserted.
+    Returns the number of rows inserted.  Retries individual chunks
+    on MySQL deadlock (error 1213) with exponential backoff.
     """
     total = 0
 
@@ -49,7 +58,25 @@ def bulk_insert_mappings(
         ]
 
         stmt = insert(ArchiveObject).values(rows).prefix_with("IGNORE")
-        session.execute(stmt)
+
+        for attempt in range(DEADLOCK_MAX_RETRIES + 1):
+            try:
+                session.execute(stmt)
+                break
+            except Exception as e:
+                if _is_deadlock(e) and attempt < DEADLOCK_MAX_RETRIES:
+                    wait = DEADLOCK_RETRY_BASE_S * (2 ** attempt)
+                    logger.warning(
+                        "Deadlock on chunk %d–%d (archive_id=%d), "
+                        "retry %d/%d in %.1fs",
+                        i, i + len(chunk), archive_id,
+                        attempt + 1, DEADLOCK_MAX_RETRIES, wait,
+                    )
+                    session.rollback()
+                    time.sleep(wait)
+                else:
+                    raise
+
         total += len(chunk)
 
         logger.info(
@@ -59,7 +86,6 @@ def bulk_insert_mappings(
             archive_id,
         )
 
-    # Caller owns the transaction (session context manager commits)
     logger.info(
         "Bulk insert complete: %s mappings for archive_id=%d",
         f"{total:,}",
