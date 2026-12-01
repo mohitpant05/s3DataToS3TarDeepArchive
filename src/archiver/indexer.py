@@ -11,7 +11,7 @@ The entire batch insert runs inside a single transaction:
 
 import logging
 
-from sqlalchemy import insert
+from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import Session
 
 from .inventory import S3Object
@@ -48,7 +48,8 @@ def bulk_insert_mappings(
             for obj in chunk
         ]
 
-        session.execute(insert(ArchiveObject), rows)
+        stmt = insert(ArchiveObject).values(rows).prefix_with("IGNORE")
+        session.execute(stmt)
         total += len(chunk)
 
         logger.info(
