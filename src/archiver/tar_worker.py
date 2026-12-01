@@ -97,16 +97,21 @@ def create_archive(
     if not os.access(resolved, os.X_OK):
         raise RuntimeError(f"s3tar binary not executable: '{resolved}'")
 
+    source_path = f"s3://{config.s3.source_bucket}/{config.s3.source_prefix}".rstrip("/")
+    dest_file = f"s3://{config.s3.dest_bucket}/{archive_key}"
+
     cmd = [
         resolved,
         "--region", config.s3.source_region,
+        "--create",
         "--manifest", str(manifest_path),
-        "--target-bucket", config.s3.dest_bucket,
-        "--target-key", archive_key,
+        "--skipManifestHeader",
+        "-f", dest_file,
+        source_path,
     ]
 
     if config.archive.s3tar_mode == "in-memory":
-        cmd.append("--in-memory")
+        cmd.append("--concat-in-memory")
 
     logger.info("Running s3tar: %s", " ".join(cmd))
 
