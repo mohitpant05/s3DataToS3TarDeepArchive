@@ -33,13 +33,11 @@ def _send(text: str) -> None:
         logger.warning("Webhook notification failed: %s", e)
 
 
-def pipeline_started(source_bucket: str, object_count: int, total_bytes: int) -> None:
+def pipeline_started(source_bucket: str) -> None:
     host = socket.gethostname()
-    size_gb = total_bytes / (1024 ** 3)
     _send(
         f"🚀 *Pipeline started* on `{host}`\n"
-        f"Source: `s3://{source_bucket}`\n"
-        f"Objects: {object_count:,} ({size_gb:.1f} GB)"
+        f"Source: `s3://{source_bucket}`"
     )
 
 

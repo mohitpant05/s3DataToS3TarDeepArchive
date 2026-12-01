@@ -327,8 +327,7 @@ def run_pipeline(
         objects = list_objects(config, size_limit_bytes=size_limit_bytes,
                               source_prefix=source_prefix)
 
-        total_bytes = sum(o.size for o in objects)
-        notify.pipeline_started(config.s3.source_bucket, len(objects), total_bytes)
+        notify.pipeline_started(config.s3.source_bucket)
 
         with db.session() as session:
             for batch_info, manifest_path in create_batches(objects, config, manifest_dir):
