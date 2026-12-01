@@ -59,7 +59,7 @@ class ArchiveConfig:
 
     tar_size_gb: float
     s3tar_binary: str
-    s3tar_mode: str  # "in-memory" or "default"
+    s3tar_mode: str  # "standard" (S3 server-side copy) or "in-memory"
     verify_before_archive: bool
     batch_concurrency: int
 
@@ -163,7 +163,7 @@ class Config:
         archive = ArchiveConfig(
             tar_size_gb=tar_size_gb,
             s3tar_binary=os.environ.get("S3TAR_BINARY", "s3tar"),
-            s3tar_mode=os.environ.get("S3TAR_MODE", "in-memory"),
+            s3tar_mode=os.environ.get("S3TAR_MODE", "standard"),
             verify_before_archive=(
                 os.environ.get("VERIFY_BEFORE_ARCHIVE", "true").lower() == "true"
             ),
