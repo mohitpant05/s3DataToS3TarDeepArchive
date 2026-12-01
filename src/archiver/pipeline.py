@@ -34,6 +34,7 @@ from .db import Database
 from .indexer import bulk_insert_mappings
 from .inventory import S3Object, list_objects, read_manifest
 from .models import ArchiveBatch, ArchiveFile
+from . import notify
 from .tar_worker import create_archive, verify_objects_unchanged
 from .transition import transition_to_deep_archive
 from .validator import validate_deep, validate_standard
@@ -293,6 +294,7 @@ def run_pipeline(
     dry_run_transition: bool = False,
 ) -> dict:
     """Run the full archival pipeline — inventory, batch, process."""
+    notify.configure(config.google_webhook_url)
     manifest_dir = Path(tempfile.mkdtemp(prefix="archiver-manifests-"))
 
     stats = {
@@ -324,6 +326,9 @@ def run_pipeline(
 
         objects = list_objects(config, size_limit_bytes=size_limit_bytes,
                               source_prefix=source_prefix)
+
+        total_bytes = sum(o.size for o in objects)
+        notify.pipeline_started(config.s3.source_bucket, len(objects), total_bytes)
 
         with db.session() as session:
             for batch_info, manifest_path in create_batches(objects, config, manifest_dir):
@@ -372,15 +377,26 @@ def run_pipeline(
                 if batch_result["status"] in ("completed", "dry_run_complete"):
                     stats["batches_completed"] += 1
                     stats["objects_indexed"] += batch_result["objects_indexed"]
+                    notify.batch_completed(
+                        db_batch.batch_id, batch_result["objects_indexed"],
+                        batch_result["status"],
+                    )
                 elif batch_result["status"] == "failed":
                     stats["batches_failed"] += 1
                     stats["errors"].extend(batch_result["errors"])
+                    notify.batch_failed(
+                        db_batch.batch_id,
+                        "; ".join(batch_result["errors"]),
+                    )
 
                 # Commit after each batch — partial progress is preserved
                 session.commit()
 
                 # Clean up local manifest after successful S3 upload + commit
                 manifest_path.unlink(missing_ok=True)
+    except Exception as e:
+        notify.pipeline_error(str(e))
+        raise
     finally:
         # Fix #13: clean up temp manifest directory
         import shutil
@@ -393,6 +409,13 @@ def run_pipeline(
         stats["batches_failed"],
     )
 
+    notify.pipeline_finished(
+        stats["batches_created"],
+        stats["batches_completed"],
+        stats["batches_failed"],
+        stats["objects_indexed"],
+    )
+
     return stats
 
 
@@ -403,6 +426,7 @@ def resume_pipeline(
     dry_run_transition: bool = False,
 ) -> dict:
     """Resume processing of unfinished batches."""
+    notify.configure(config.google_webhook_url)
     stats = {
         "batches_resumed": 0,
         "batches_completed": 0,
@@ -489,6 +513,13 @@ def resume_pipeline(
         stats["batches_resumed"],
         stats["batches_completed"],
         stats["batches_failed"],
+    )
+
+    notify.pipeline_finished(
+        stats["batches_resumed"],
+        stats["batches_completed"],
+        stats["batches_failed"],
+        stats["objects_indexed"],
     )
 
     return stats

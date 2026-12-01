@@ -72,6 +72,7 @@ class Config:
     s3: S3Config
     archive: ArchiveConfig
     log_level: str
+    google_webhook_url: str | None
 
     @classmethod
     def from_env(cls, env_file: str | None = None) -> "Config":
@@ -159,5 +160,7 @@ class Config:
         )
 
         log_level = os.environ.get("LOG_LEVEL", "INFO")
+        google_webhook_url = os.environ.get("GOOGLE_WEBHOOK_URL")
 
-        return cls(mysql=mysql, s3=s3, archive=archive, log_level=log_level)
+        return cls(mysql=mysql, s3=s3, archive=archive, log_level=log_level,
+                   google_webhook_url=google_webhook_url)
