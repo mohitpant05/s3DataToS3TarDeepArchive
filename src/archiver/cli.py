@@ -171,14 +171,14 @@ def init(ctx: click.Context) -> None:
 
 @cli.command()
 @click.option("--source-prefix", default=None, help="Override SOURCE_PREFIX for this run")
-@click.option("--size-limit", default="10GB", help="Total source size to process (e.g. 10GB)")
+@click.option("--size-limit", default=None, help="Cap on total source size to process (e.g. 10GB). Default: no limit.")
 @click.option("--deep-validate", is_flag=True, help="Download TARs and verify checksums")
 @click.option("--dry-run-transition", is_flag=True, help="Skip actual Deep Archive transition")
 @click.pass_context
 def run(
     ctx: click.Context,
     source_prefix: str | None,
-    size_limit: str,
+    size_limit: str | None,
     deep_validate: bool,
     dry_run_transition: bool,
 ) -> None:
@@ -190,8 +190,11 @@ def run(
         click.echo("Tables not found. Run 'archiver init' first.", err=True)
         sys.exit(1)
 
-    size_bytes = _parse_size(size_limit)
-    click.echo(f"Pipeline starting — size limit: {size_limit} ({size_bytes:,} bytes)")
+    size_bytes = _parse_size(size_limit) if size_limit else None
+    if size_bytes is not None:
+        click.echo(f"Pipeline starting — size limit: {size_limit} ({size_bytes:,} bytes)")
+    else:
+        click.echo("Pipeline starting — no size limit (processing all objects)")
 
     from .pipeline import run_pipeline
 
