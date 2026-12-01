@@ -359,22 +359,16 @@ def _collect_result(future, futures_map: dict, stats: dict) -> None:
     if batch_result["status"] in ("completed", "dry_run_complete"):
         stats["batches_completed"] += 1
         stats["objects_indexed"] += batch_result["objects_indexed"]
-        try:
-            notify.batch_completed(
-                batch_id, batch_result["objects_indexed"],
-                batch_result["status"],
-            )
-        except Exception:
-            logger.warning("[Batch %d] Notification failed", batch_id, exc_info=True)
+        notify.batch_completed(
+            batch_id, batch_result["objects_indexed"],
+            batch_result["status"],
+        )
     elif batch_result["status"] == "failed":
         stats["batches_failed"] += 1
         stats["errors"].extend(batch_result["errors"])
-        try:
-            notify.batch_failed(
-                batch_id, "; ".join(batch_result["errors"]),
-            )
-        except Exception:
-            logger.warning("[Batch %d] Notification failed", batch_id, exc_info=True)
+        notify.batch_failed(
+            batch_id, "; ".join(batch_result["errors"]),
+        )
 
 
 def _run_worker_batch(
