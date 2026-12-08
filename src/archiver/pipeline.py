@@ -470,6 +470,8 @@ def run_pipeline(
         "batches_completed": 0,
         "batches_failed": 0,
         "objects_indexed": 0,
+        "total_objects": 0,
+        "total_bytes": 0,
         "errors": [],
     }
 
@@ -555,6 +557,8 @@ def run_pipeline(
                 session.commit()
 
                 stats["batches_created"] += 1
+                stats["total_objects"] += batch_info.object_count
+                stats["total_bytes"] += batch_info.total_size
                 logger.info(
                     "[Batch %d] Created — %d objects, %s bytes",
                     batch_id,
@@ -574,6 +578,13 @@ def run_pipeline(
 
                 manifest_path.unlink(missing_ok=True)
                 _drain_done()
+
+        notify.pipeline_batches_ready(
+            stats["batches_created"],
+            stats["total_objects"],
+            stats["total_bytes"],
+            concurrency,
+        )
 
         executor.shutdown(wait=True)
         _drain_done()

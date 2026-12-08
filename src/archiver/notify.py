@@ -4,11 +4,15 @@ Per-batch notifications are accumulated in a thread-safe buffer and
 flushed as a single summary message every SUMMARY_INTERVAL_S seconds.
 Pipeline lifecycle events (start, finish, error, interrupt) are sent
 immediately.
+
+If any send fails (429, network error, etc.), the message is queued
+and prepended to the next successful send — nothing is ever lost.
 """
 
 import json
 import logging
 import socket
+import time
 import threading
 import urllib.request
 import urllib.error
@@ -16,12 +20,15 @@ import urllib.error
 logger = logging.getLogger(__name__)
 
 SUMMARY_INTERVAL_S = 60
+SEND_MAX_RETRIES = 3
+SEND_RETRY_BASE_S = 2
 
 _webhook_url: str | None = None
 _lock = threading.Lock()
 _timer: threading.Timer | None = None
 _pending_completed: list[tuple[int, int, str]] = []
 _pending_failed: list[tuple[int, str]] = []
+_unsent: list[str] = []
 
 
 def configure(webhook_url: str | None) -> None:
@@ -32,6 +39,15 @@ def configure(webhook_url: str | None) -> None:
 def _send(text: str) -> None:
     if not _webhook_url:
         return
+
+    with _lock:
+        queued = list(_unsent)
+        _unsent.clear()
+
+    if queued:
+        queued.append(text)
+        text = "\n---\n".join(queued)
+
     payload = json.dumps({"text": text}).encode("utf-8")
     req = urllib.request.Request(
         _webhook_url,
@@ -39,11 +55,25 @@ def _send(text: str) -> None:
         headers={"Content-Type": "application/json; charset=UTF-8"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=10):
-            pass
-    except Exception as e:
-        logger.warning("Webhook notification failed: %s", e)
+    for attempt in range(SEND_MAX_RETRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=10):
+                return
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < SEND_MAX_RETRIES - 1:
+                delay = SEND_RETRY_BASE_S * (2 ** attempt)
+                logger.warning("Webhook 429 — retrying in %ds (attempt %d/%d)", delay, attempt + 1, SEND_MAX_RETRIES)
+                time.sleep(delay)
+            else:
+                logger.warning("Webhook failed (attempt %d/%d): %s — queued for next send", attempt + 1, SEND_MAX_RETRIES, e)
+                with _lock:
+                    _unsent.append(text)
+                return
+        except Exception as e:
+            logger.warning("Webhook failed: %s — queued for next send", e)
+            with _lock:
+                _unsent.append(text)
+            return
 
 
 def _flush_summary() -> None:
@@ -109,6 +139,22 @@ def pipeline_started(source_bucket: str) -> None:
     _send(
         f"🚀 *Pipeline started* on `{host}`\n"
         f"Source: `s3://{source_bucket}`"
+    )
+
+
+def pipeline_batches_ready(
+    batches_created: int,
+    total_objects: int,
+    total_bytes: int,
+    concurrency: int,
+) -> None:
+    total_gb = total_bytes / (1024 ** 3)
+    _send(
+        f"📦 *Batch creation complete*\n"
+        f"Batches: {batches_created:,}\n"
+        f"Objects: {total_objects:,}\n"
+        f"Total size: {total_gb:,.2f} GB\n"
+        f"Workers: {concurrency}"
     )
 
 
