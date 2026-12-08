@@ -59,8 +59,8 @@ def _worker_id() -> str:
 
 
 def _utcnow() -> datetime:
-    """Timezone-aware UTC now."""
-    return datetime.now(timezone.utc)
+    """Naive UTC now — matches MySQL DATETIME (no timezone info)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _claim_batch(session: Session, batch: ArchiveBatch) -> bool:
