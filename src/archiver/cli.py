@@ -225,11 +225,13 @@ def run(
 @cli.command()
 @click.option("--deep-validate", is_flag=True, help="Download TARs and verify checksums")
 @click.option("--dry-run-transition", is_flag=True, help="Skip actual Deep Archive transition")
+@click.option("--retry-failed", is_flag=True, help="Reset FAILED batches and reprocess them")
 @click.pass_context
 def resume(
     ctx: click.Context,
     deep_validate: bool,
     dry_run_transition: bool,
+    retry_failed: bool,
 ) -> None:
     """Resume processing of unfinished batches."""
     config = _get_config(ctx)
@@ -246,6 +248,7 @@ def resume(
         db=db,
         deep_validate=deep_validate,
         dry_run_transition=dry_run_transition,
+        retry_failed=retry_failed,
     )
 
     click.echo("\n=== Resume Complete ===")

@@ -629,6 +629,7 @@ def resume_pipeline(
     db: Database,
     deep_validate: bool = False,
     dry_run_transition: bool = False,
+    retry_failed: bool = False,
 ) -> dict:
     """Resume processing of unfinished batches."""
     notify.configure(config.google_webhook_url)
@@ -644,9 +645,25 @@ def resume_pipeline(
         "errors": [],
     }
 
-    terminal = {"COMPLETED", "FAILED"}
-
     with db.session() as session:
+        if retry_failed:
+            failed_batches = session.execute(
+                select(ArchiveBatch).where(
+                    ArchiveBatch.batch_status == "FAILED"
+                )
+            ).scalars().all()
+            for b in failed_batches:
+                if b.manifest_key:
+                    _cleanup_partial_archive(config, b.batch_id)
+                    b.batch_status = "MANIFEST_READY"
+                    b.error_message = None
+                    b.locked_by = None
+                    b.locked_at = None
+                    logger.info("Reset FAILED batch %d to MANIFEST_READY", b.batch_id)
+            session.commit()
+            logger.info("Reset %d failed batches for retry", len(failed_batches))
+
+        terminal = {"COMPLETED", "FAILED"}
         batches = session.execute(
             select(ArchiveBatch).where(
                 ArchiveBatch.batch_status.notin_(terminal)
