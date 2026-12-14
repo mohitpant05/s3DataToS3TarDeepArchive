@@ -12,6 +12,7 @@ Commands:
   restore-status   Check restore progress
   backup-index     Export index to S3 as gzipped CSV
   transition       Move verified archives to Deep Archive
+  cleanup-source   Delete source objects for completed batches (free)
 """
 
 import logging
@@ -121,7 +122,7 @@ def init(ctx: click.Context) -> None:
     db.create_tables()
 
     if db.check_tables_exist():
-        click.echo("  Tables ready: archive_batches, archive_files, archive_objects")
+        click.echo("  Tables ready: archive_batches, archive_files, archive_objects, delete_failures")
 
     # 2. AWS identity + S3 preflight checks
     click.echo("\nResolving AWS identity...")
@@ -282,7 +283,12 @@ def status(ctx: click.Context) -> None:
 
     with db.session() as session:
         batch_stats = session.execute(
-            select(ArchiveBatch.batch_status, func.count())
+            select(
+                ArchiveBatch.batch_status,
+                func.count().label("batches"),
+                func.sum(ArchiveBatch.expected_objects).label("objects"),
+                func.sum(ArchiveBatch.expected_bytes).label("bytes"),
+            )
             .group_by(ArchiveBatch.batch_status)
         ).all()
 
@@ -302,8 +308,15 @@ def status(ctx: click.Context) -> None:
 
     if batch_stats:
         click.echo("Batch Status:")
-        for status_name, count in batch_stats:
-            click.echo(f"  {status_name:35s} {count:>8,}")
+        click.echo(f"  {'Status':25s} {'Batches':>8s} {'Objects':>12s} {'Size':>16s}")
+        click.echo(f"  {'-' * 25} {'-' * 8} {'-' * 12} {'-' * 16}")
+        for status_name, batches, objects, total_bytes in batch_stats:
+            objects = objects or 0
+            total_bytes = total_bytes or 0
+            size_gb = total_bytes / (1024 ** 3)
+            click.echo(
+                f"  {status_name:25s} {batches:>8,} {objects:>12,} {size_gb:>13,.2f} GB"
+            )
     else:
         click.echo("  No batches yet")
 
@@ -439,3 +452,45 @@ def transition(ctx: click.Context, batch_id: int | None, dry_run: bool) -> None:
         click.echo(f"  {r['archive_key']}{size_str}: {r['action']}")
 
     click.echo(f"\nTotal: {len(results)} archives")
+
+
+# -----------------------------------------------------------------------
+# cleanup-source
+# -----------------------------------------------------------------------
+
+@cli.command("cleanup-source")
+@click.option("--batch-id", default=None, type=int, help="Delete sources for only this batch")
+@click.option("--dry-run", is_flag=True, help="Show what would be deleted without deleting")
+@click.pass_context
+def cleanup_source(ctx: click.Context, batch_id: int | None, dry_run: bool) -> None:
+    """Delete source objects for COMPLETED batches.
+
+    Only deletes keys verified present in archive_objects.
+    Continues past errors. Sends per-batch reports to Google Chat.
+    S3 DELETE requests are free on Standard storage.
+    """
+    config = _get_config(ctx)
+    db = _get_db(ctx)
+
+    if not db.check_tables_exist():
+        click.echo("Tables not found. Run 'archiver init' first.", err=True)
+        sys.exit(1)
+
+    from .cleanup import cleanup_archived_sources
+
+    stats = cleanup_archived_sources(
+        config=config,
+        db=db,
+        dry_run=dry_run,
+        batch_id=batch_id,
+    )
+
+    click.echo("\n=== Source Cleanup Complete ===")
+    click.echo(f"  Dry run:              {stats['dry_run']}")
+    click.echo(f"  Batches processed:    {stats['batches_processed']}")
+    click.echo(f"  Batches fully deleted: {stats['batches_fully_deleted']}")
+    click.echo(f"  Batches skipped:      {stats['batches_skipped']}")
+    click.echo(f"  Batches errored:      {stats['batches_errored']}")
+    click.echo(f"  Keys found:           {stats['keys_found']:,}")
+    click.echo(f"  Keys deleted:         {stats['keys_deleted']:,}")
+    click.echo(f"  Keys failed:          {stats['keys_failed']:,}")

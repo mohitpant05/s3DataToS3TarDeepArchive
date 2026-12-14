@@ -663,7 +663,7 @@ def resume_pipeline(
             session.commit()
             logger.info("Reset %d failed batches for retry", len(failed_batches))
 
-        terminal = {"COMPLETED", "FAILED"}
+        terminal = {"COMPLETED", "FAILED", "SOURCE_DELETED"}
         batches = session.execute(
             select(ArchiveBatch).where(
                 ArchiveBatch.batch_status.notin_(terminal)

@@ -1,9 +1,10 @@
 """SQLAlchemy ORM models for archive tracking.
 
-Three tables:
+Four tables:
   archive_batches  — processing state machine (one row per batch)
   archive_files    — one row per TAR archive
   archive_objects  — one row per original S3 object (363 M at full scale)
+  delete_failures  — failed source-key deletions (for retry)
 
 Indexing strategy for archive_objects:
   - Auto-increment BIGINT PK: sequential inserts → InnoDB pages fill in order,
@@ -198,6 +199,10 @@ class ArchiveObject(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=lambda: datetime.now(timezone.utc),
     )
+    source_deleted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True,
+        comment="When the source S3 object was deleted — NULL means not yet deleted",
+    )
 
     # Relationships
     archive: Mapped["ArchiveFile"] = relationship(back_populates="objects")
@@ -206,4 +211,40 @@ class ArchiveObject(Base):
         Index("idx_object_hash", "object_hash", unique=True),
         Index("idx_obj_archive_id", "archive_id"),
         {"mysql_row_format": "DYNAMIC"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# delete_failures
+# ---------------------------------------------------------------------------
+
+class DeleteFailure(Base):
+    """Failed source-key deletions — kept for retry and audit."""
+
+    __tablename__ = "delete_failures"
+
+    id: Mapped[int] = mapped_column(
+        BIGINT(unsigned=True), primary_key=True, autoincrement=True,
+    )
+    batch_id: Mapped[int] = mapped_column(
+        BIGINT(unsigned=True), nullable=False,
+    )
+    bucket_name: Mapped[str] = mapped_column(
+        String(63), nullable=False,
+    )
+    object_key: Mapped[bytes] = mapped_column(
+        VARBINARY(1024), nullable=False,
+    )
+    error_code: Mapped[str] = mapped_column(
+        String(64), nullable=False,
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(
+        String(512), nullable=True,
+    )
+    failed_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        Index("idx_df_batch_id", "batch_id"),
     )

@@ -85,9 +85,35 @@ class Database:
     def create_tables(self) -> None:
         """Issue CREATE TABLE IF NOT EXISTS for every model."""
         Base.metadata.create_all(self.engine)
+        self._apply_migrations()
+
+    def _apply_migrations(self) -> None:
+        """Add columns/tables that create_all cannot add to existing tables.
+
+        Tries ALGORITHM=INSTANT (MySQL 8.0.12+) first to avoid a full
+        table rebuild on the 86M-row archive_objects table.  Falls back
+        to a regular ALTER if INSTANT is not supported.
+        """
+        inspector = inspect(self.engine)
+
+        if "archive_objects" in inspector.get_table_names():
+            columns = {c["name"] for c in inspector.get_columns("archive_objects")}
+            if "source_deleted_at" not in columns:
+                alter_sql = (
+                    "ALTER TABLE archive_objects "
+                    "ADD COLUMN source_deleted_at DATETIME NULL "
+                    "COMMENT 'When the source S3 object was deleted'"
+                )
+                with self.engine.connect() as conn:
+                    try:
+                        conn.execute(text(alter_sql + ", ALGORITHM=INSTANT"))
+                    except Exception:
+                        conn.rollback()
+                        conn.execute(text(alter_sql))
+                    conn.commit()
 
     def check_tables_exist(self) -> bool:
-        """Return True if all three required tables are present."""
+        """Return True if all required tables are present."""
         required = {"archive_batches", "archive_files", "archive_objects"}
         existing = set(inspect(self.engine).get_table_names())
         return required.issubset(existing)

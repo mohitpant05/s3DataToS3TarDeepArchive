@@ -180,6 +180,10 @@ def pipeline_error(error: str) -> None:
     _send(f"🔥 *Pipeline crashed* on `{host}`\n```{error}```")
 
 
+def cleanup_event(text: str) -> None:
+    _send(text)
+
+
 def pipeline_interrupted(batches_completed: int, objects_indexed: int) -> None:
     flush()
     host = socket.gethostname()
